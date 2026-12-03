@@ -6177,6 +6177,7 @@ const STATE = {
   //   null     → empty
   stSource: null,
   stProxyMeta: null,      // { fiscalYears:[], syncedAt, rowCount }
+  stLastUpload: null,     // { at, files[], rows, newRows } — set on ST upload, persisted in localStorage
   avantRaw: [],           // raw Avant rows (Non-AR cash detail). Optional — used for enrichment only.
   // Provenance for avantRaw (mirrors stSource — Phase 02-02 migration to /avant/*).
   //   'proxy'  → hydrated from local proxy /avant/data
@@ -6614,6 +6615,7 @@ function visibleColumns() {
 // localStorage holds only small config (column mapping). Row data lives in IDB.
 const LS_KEYS = {
   stColMap:   'recon.stColMap',
+  stLastUpload: 'recon.stLastUpload',  // { at, files[], rows, newRows } — most recent ST upload only
   tableState: 'recon.tableState',
   // Per-session UI prefs that should be wiped on "Start fresh" / Clear All
   // alongside the rest of the local state.
@@ -14013,18 +14015,31 @@ function applyStBatchPerFile(perFile) {
   // while customer/order views still see them.
   const asTransition = !!STATE._importAsTransition;
   STATE._importAsTransition = false; // consume — next import is normal ST again
-  let added = 0, dropped = 0;
-  perFile.forEach(p => {
+  let dropped = 0;
+  const batch = perFile.map(p => {
     const _stLabel = p.name || '';
-    const _stExisting = _stLabel ? STATE.stRaw.filter(r => r._fileLabel !== _stLabel) : STATE.stRaw;
     const projected = p.rows
-      .map((r, i) => projectStRow(r, p.mapping, _stExisting.length + i))
+      .map((r, i) => projectStRow(r, p.mapping, i))
       .filter(r => !isBlankProjected(r) ? true : (dropped++, false));
     if (asTransition) projected.forEach(r => { r._isTransition = true; });
     projected.forEach(r => Object.assign(r, { _ingestSource: 'manual', _fileLabel: _stLabel }));
-    STATE.stRaw = [..._stExisting, ...projected].map((r, i) => Object.assign({}, r, { _id: `S-${i}` }));
-    added += projected.length;
+    return projected;
   });
+  // Incremental merge: an upload only supersedes the invoices / orders it
+  // contains; everything else already loaded is kept. A partial export
+  // (e.g. last 30 days) can be dropped without re-pulling full history.
+  const merge = mergeStIncremental(STATE.stRaw, batch, asTransition);
+  STATE.stRaw = merge.rows.map((r, i) => Object.assign({}, r, { _id: `S-${i}` }));
+  const added = merge.incomingCount;
+  if (added) {
+    STATE.stLastUpload = {
+      at: new Date().toISOString(),
+      files: [...new Set(perFile.map(p => String(p.name || '').replace(/ \[[^\]]*\]$/, '')))],
+      rows: added, newRows: merge.newRows,
+      transition: asTransition,
+    };
+    lsSave(LS_KEYS.stLastUpload, STATE.stLastUpload);
+  }
   enrichStWithRenewals(); // stamp every ST row with renewal/term metadata
   // Phase 15 / QLINK-05 — ST file-ingest trigger. Recompute crosslink + persist
   // updated linkedSt / fulfillmentStatus into quotes-cache.json. Fire-and-forget
@@ -14054,6 +14069,7 @@ function applyStBatchPerFile(perFile) {
   // batch — use replace:true so the proxy mirrors the dashboard's view.
   if (added) {
     postProxyIngest('/st/ingest', STATE.stRaw, { replace: true, fiscalYear: STATE.fy?.fy || '' })
+      .then(() => { try { window.populateDataSourceCards?.(); } catch (_) {} })
       .catch(e => toast('warn', 'Proxy ST ingest failed', `${e.message} — data is in memory only, retry from data-source card to persist.`));
   }
   // Manual upload sets stSource — clear any 'proxy' provenance so subsequent
@@ -14065,8 +14081,117 @@ function applyStBatchPerFile(perFile) {
   const fuzzyMsg = fuzzyStamped ? ` · merged ${fuzzyStamped} name variants under synthesized parents` : '';
   const label = asTransition ? 'Customer Transitions imported' : 'SalesTrak imported';
   const tail  = asTransition ? ' · marked as transition (excluded from pay)' : '';
-  toast('success', label, `${added} rows from ${perFile.length} file${perFile.length>1?'s':''}${dropMsg}${fuzzyMsg} · ${STATE.stRaw.length} total${tail}`);
+  const mergeMsg = ` (${merge.newRows} new · ${added - merge.newRows} refreshed)`;
+  toast('success', label, `${added} rows from ${perFile.length} file${perFile.length>1?'s':''}${mergeMsg}${dropMsg}${fuzzyMsg} · ${STATE.stRaw.length} total${tail}`);
+  try { window.populateDataSourceCards?.(); } catch (_) {}
   scheduleSnapshotExport();
+}
+
+// ─────────────────────────────────────────────
+// mergeStIncremental — row-level upsert for SalesTrak uploads
+// ─────────────────────────────────────────────
+// SalesTrak has no line-number column, so the merge works at the document
+// level, where the export is authoritative:
+//   • Invoice rows (have invoiceNo): an upload containing invoice N replaces
+//     every existing line of invoice N. Invoices are immutable once issued,
+//     so this is an exact refresh.
+//   • Open-order rows (no invoiceNo): an upload containing open lines for
+//     order O replaces every existing open line of order O.
+//   • If the upload carries ANY open-order rows (i.e. it includes an Order
+//     tab), it's treated as the current open-order picture for the orders
+//     it touches: an order that now appears only as invoiced has its stale
+//     open lines removed, so open sell isn't counted on top of the invoice.
+//     Invoice-only uploads leave open lines alone.
+//   • Rows with neither key are de-duplicated by exact content.
+// Files within one batch are applied in order, so a later file beats an
+// earlier one for the same invoice/order; tabs of the same file never
+// supersede each other's rows. Customer Transition rows merge only against
+// other transition rows (and normal ST only against normal ST).
+function mergeStIncremental(existingRows, batchFiles, asTransition) {
+  const norm = v => (v === undefined || v === null) ? '' : String(v).trim().toUpperCase();
+  const invKey = r => norm(r.invoiceNo);
+  const ordKey = r => norm(r.orderNumber);
+  const sigOf = r => {
+    const o = {};
+    Object.keys(r).sort().forEach(k => { if (k[0] !== '_') o[k] = r[k]; });
+    return JSON.stringify(o);
+  };
+
+  // 1) Flatten the batch, letting later files supersede earlier ones.
+  //    Multi-tab entries of the same file ("name.xlsx [Tab]") are grouped
+  //    first — they're complementary (Invoice vs Order tab), not competing.
+  const baseName = label => String(label || '').replace(/ \[[^\]]*\]$/, '');
+  const groups = [];
+  batchFiles.forEach(rows => {
+    if (!rows.length) return;
+    const base = baseName(rows[0]._fileLabel);
+    const last = groups[groups.length - 1];
+    if (last && last.base === base) last.rows.push(...rows);
+    else groups.push({ base, rows: [...rows] });
+  });
+  let incoming = [];
+  groups.forEach(({ rows }) => {
+    const inv = new Set(), open = new Set();
+    rows.forEach(r => {
+      const i = invKey(r), o = ordKey(r);
+      if (i) inv.add(i); else if (o) open.add(o);
+    });
+    incoming = incoming.filter(r => {
+      const i = invKey(r), o = ordKey(r);
+      if (i) return !inv.has(i);
+      if (o) return !open.has(o);
+      return true;
+    });
+    incoming.push(...rows);
+  });
+
+  // 2) Build the supersede sets from the final incoming rows.
+  const incInv = new Set(), incOpenOrd = new Set(), incInvOrd = new Set(), incSigs = new Set();
+  let hasOpenRows = false;
+  incoming.forEach(r => {
+    const i = invKey(r), o = ordKey(r);
+    if (i) { incInv.add(i); if (o) incInvOrd.add(o); }
+    else if (o) { incOpenOrd.add(o); hasOpenRows = true; }
+    else incSigs.add(sigOf(r));
+  });
+  // Unkeyed incoming rows that already exist verbatim are skipped (not re-added).
+  const existingSigs = new Set();
+
+  // 3) Drop superseded existing rows (same transition scope only).
+  let replacedRows = 0;
+  const kept = (existingRows || []).filter(r => {
+    if (!!r._isTransition !== !!asTransition) return true;
+    const i = invKey(r), o = ordKey(r);
+    let superseded = false;
+    if (i) superseded = incInv.has(i);
+    else if (o) superseded = incOpenOrd.has(o) || (hasOpenRows && incInvOrd.has(o));
+    else {
+      const s = sigOf(r);
+      if (incSigs.has(s)) existingSigs.add(s);
+    }
+    if (superseded) replacedRows++;
+    return !superseded;
+  });
+  const fresh = incoming.filter(r => (invKey(r) || ordKey(r)) ? true : !existingSigs.has(sigOf(r)));
+  // "New" = rows for an invoice / open order that wasn't loaded before.
+  const hadInv = new Set(), hadOpen = new Set();
+  (existingRows || []).forEach(r => {
+    if (!!r._isTransition !== !!asTransition) return;
+    const i = invKey(r), o = ordKey(r);
+    if (i) hadInv.add(i); else if (o) hadOpen.add(o);
+  });
+  const newRows = fresh.filter(r => {
+    const i = invKey(r), o = ordKey(r);
+    if (i) return !hadInv.has(i);
+    if (o) return !hadOpen.has(o);
+    return true;
+  }).length;
+  return {
+    rows: [...kept, ...fresh],
+    incomingCount: fresh.length,
+    replacedRows,
+    newRows,
+  };
 }
 
 // ─────────────────────────────────────────────
@@ -42328,6 +42453,8 @@ Use the response format from SYSTEM_PROMPT.`;
       } catch (e) { console.warn('proxy /st/clear failed', e); }
       STATE.stRaw = []; STATE.unified = [];
       STATE.stSource = null; STATE.stProxyMeta = null;
+      STATE.stLastUpload = null;
+      try { localStorage.removeItem(LS_KEYS.stLastUpload); } catch (_) {}
       try { rebuild(); } catch (_) {}
       return;
     }
@@ -43155,6 +43282,16 @@ Use the response format from SYSTEM_PROMPT.`;
     _dsDetected.nice = { kind:'pending', count:0 };
     renderStatusEmpty('nice', 'No NICE data yet', 'Upload a NICE PortletExport CSV/XLSX, or use the Sync Commission bookmarklet from NICE SPM.', 'Upload PortletExport →', 'nice');
   }
+  // "Last upload" line for the SalesTrak card. Uploads merge incrementally,
+  // so this describes only the most recent drop — history is untouched.
+  function stLastUploadSub() {
+    const u = (typeof STATE !== 'undefined' && STATE.stLastUpload) || lsLoad(LS_KEYS.stLastUpload);
+    if (!u || !u.at) return '';
+    const ago = dsAgoShort(Date.now() - new Date(u.at).getTime());
+    const files = Array.isArray(u.files) ? u.files : [];
+    const name = files.length > 1 ? `${files[0]} +${files.length - 1}` : (files[0] || 'file');
+    return `Last upload ${ago} · ${name} · ${Number(u.rows || 0).toLocaleString()} rows (${Number(u.newRows || 0).toLocaleString()} new)`;
+  }
   async function populateStCard() {
     setCornerEnabled('salestrak', 'clear', false);
     let proxyHasData = false;
@@ -43185,7 +43322,7 @@ Use the response format from SYSTEM_PROMPT.`;
       renderStatusHasData('salestrak', {
         rowCount: proxyMeta.totalRows,
         rowLabel: proxyMeta.totalRows === 1 ? 'invoice row' : 'invoice rows',
-        sub: `${proxyMeta.fyLabel} · local proxy · synced ${proxyMeta.savedAt ? dsAgoShort(Date.now() - new Date(proxyMeta.savedAt).getTime()) : '—'}`,
+        sub: stLastUploadSub() || `${proxyMeta.fyLabel} · local proxy · synced ${proxyMeta.savedAt ? dsAgoShort(Date.now() - new Date(proxyMeta.savedAt).getTime()) : '—'}`,
         kind: 'synced',
       });
       return;
@@ -43205,7 +43342,7 @@ Use the response format from SYSTEM_PROMPT.`;
       renderStatusHasData('salestrak', {
         rowCount,
         rowLabel: rowCount === 1 ? 'invoice row' : 'invoice rows',
-        sub: `${sourceLabel} · this session`,
+        sub: stLastUploadSub() || `${sourceLabel} · this session`,
         kind: 'imported',
       });
     } catch (_) {
