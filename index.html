@@ -2333,7 +2333,7 @@
     <div class="gs-brand-divider"></div>
     <div class="gs-brand-ver">
       <div class="gs-brand-ver-row"><span class="gs-brand-ver-label">v</span><span class="gs-brand-ver-num">3.0</span></div>
-      <span class="gs-brand-ver-ts" id="ver-ts">Dec 03 · 01:12 PM ET</span>
+      <span class="gs-brand-ver-ts" id="ver-ts">Dec 03 · 01:30 PM ET</span>
     </div>
   </div>
   <div id="proxy-sync-status" onclick="proxySyncStatusClick()" title="Proxy data sync status">
@@ -2494,7 +2494,7 @@
         <div class="upload-brand-ver">
           <p class="upload-brand-ver-label">version</p>
           <p class="upload-brand-ver-num">3.0</p>
-          <p class="upload-brand-ver-ts">Dec 03 · 01:12 PM ET</p>
+          <p class="upload-brand-ver-ts">Dec 03 · 01:30 PM ET</p>
         </div>
       </div>
       <p class="upload-tagline">CRM and NICE sync via bookmarklets — drop SalesTrak files anywhere on this page.</p>
@@ -2759,7 +2759,7 @@
       <div class="ds-brand-ver">
         <div class="ds-brand-ver-label">version</div>
         <div class="ds-brand-ver-num">3.0</div>
-        <div class="ds-brand-ver-ts">Dec 03 · 01:12 PM ET</div>
+        <div class="ds-brand-ver-ts">Dec 03 · 01:30 PM ET</div>
       </div>
     </div>
   </div>
@@ -2983,7 +2983,7 @@
       <div class="page-brand-ver">
         <div class="page-brand-ver-label">version</div>
         <div class="page-brand-ver-num">3.0</div>
-        <div class="page-brand-ver-ts" id="ver-ts">Dec 03 · 01:12 PM ET</div>
+        <div class="page-brand-ver-ts" id="ver-ts">Dec 03 · 01:30 PM ET</div>
       </div>
     </div>
     <div class="header-actions">
@@ -6122,6 +6122,7 @@ async function loadSnapshot(file) {
     STATE.niceRaw       = snap.niceRaw       || [];
     STATE.niceSource    = snap.niceSource    || 'snapshot';
     STATE.stRaw         = snap.stRaw         || [];
+    try { reconcileStInvoiceVsOrders(STATE.stRaw); } catch (_) {}
     STATE.stSource      = snap.stSource      || 'snapshot';
     STATE.avantRaw      = snap.avantRaw      || [];
     STATE.avantSource   = snap.avantSource   || 'snapshot';
@@ -7558,6 +7559,7 @@ async function _hydrateStFromProxyImpl({ silent = false } = {}) {
   const _stManual = (STATE.stRaw || []).filter(r => r._ingestSource === 'manual');
   const _stProxy  = allRows.map(r => Object.assign({}, r, { _ingestSource: 'proxy' }));
   STATE.stRaw = [..._stProxy, ..._stManual].map((r, i) => Object.assign({}, r, { _id: `S-${i}` }));
+  reconcileStInvoiceVsOrders(STATE.stRaw);
   STATE.stSource = 'proxy';
   STATE.stProxyMeta = { fiscalYears: fyList, syncedAt: lastSavedAt, rowCount: proxyCount };
 
@@ -14035,7 +14037,10 @@ function applyStBatchPerFile(perFile) {
       .map((r, i) => projectStRow(r, p.mapping, i))
       .filter(r => !isBlankProjected(r) ? true : (dropped++, false));
     if (asTransition) projected.forEach(r => { r._isTransition = true; });
-    projected.forEach(r => Object.assign(r, { _ingestSource: 'manual', _fileLabel: _stLabel, _uploadId: uploadId }));
+    // Invoice export (has an Invoice No column) vs open-orders export (no
+    // invoice column). Drives merge keys and the invoice/order de-dupe.
+    const _stKind = p.mapping && p.mapping.invoiceNo ? 'inv' : 'ord';
+    projected.forEach(r => Object.assign(r, { _ingestSource: 'manual', _fileLabel: _stLabel, _uploadId: uploadId, _stKind }));
     return projected;
   });
   // Incremental merge: an upload only supersedes the invoices / orders it
@@ -14053,6 +14058,7 @@ function applyStBatchPerFile(perFile) {
     };
     lsSave(LS_KEYS.stLastUpload, STATE.stLastUpload);
   }
+  reconcileStInvoiceVsOrders(STATE.stRaw); // drop order-file billing already on invoices
   enrichStWithRenewals(); // stamp every ST row with renewal/term metadata
   // Phase 15 / QLINK-05 — ST file-ingest trigger. Recompute crosslink + persist
   // updated linkedSt / fulfillmentStatus into quotes-cache.json. Fire-and-forget
@@ -14114,27 +14120,28 @@ function applyStBatchPerFile(perFile) {
 // ─────────────────────────────────────────────
 // mergeStIncremental — row-level upsert for SalesTrak uploads
 // ─────────────────────────────────────────────
-// SalesTrak has no line-number column, so the merge works at the document
-// level, where the export is authoritative:
-//   • Invoice rows (have invoiceNo): an upload containing invoice N replaces
-//     every existing line of invoice N. Invoices are immutable once issued,
-//     so this is an exact refresh.
-//   • Open-order rows (no invoiceNo): an upload containing open lines for
-//     order O replaces every existing open line of order O.
-//   • If the upload carries ANY open-order rows (i.e. it includes an Order
-//     tab), it's treated as the current open-order picture for the orders
-//     it touches: an order that now appears only as invoiced has its stale
-//     open lines removed, so open sell isn't counted on top of the invoice.
-//     Invoice-only uploads leave open lines alone.
+// Two SalesTrak exports feed ST: the INVOICE export (one row per invoice
+// line, has Invoice No) and the OPEN-ORDERS export (one row per order line,
+// no Invoice No; carries Open Sell plus Net Sell already billed). Rows are
+// tagged _stKind 'inv' / 'ord' at import (older rows: inferred from
+// invoiceNo). SalesTrak has no line-number column, so the merge works at
+// the document level, where each export is authoritative:
+//   • Invoice rows: an upload containing invoice N replaces every stored
+//     line of invoice N (invoices are immutable once issued).
+//   • Order rows: an upload containing order O replaces every stored
+//     order-file line of O (the export lists all of O's lines).
 //   • Rows with neither key are de-duplicated by exact content.
+// Overlap BETWEEN the two exports is not handled here (both are kept) —
+// reconcileStInvoiceVsOrders() resolves it when totals are computed.
 // Files within one batch are applied in order, so a later file beats an
 // earlier one for the same invoice/order; tabs of the same file never
 // supersede each other's rows. Customer Transition rows merge only against
 // other transition rows (and normal ST only against normal ST).
 function mergeStIncremental(existingRows, batchFiles, asTransition) {
   const norm = v => (v === undefined || v === null) ? '' : String(v).trim().toUpperCase();
-  const invKey = r => norm(r.invoiceNo);
-  const ordKey = r => norm(r.orderNumber);
+  const isInv  = r => r._stKind ? r._stKind === 'inv' : !!norm(r.invoiceNo);
+  const invKey = r => isInv(r) ? norm(r.invoiceNo) : '';
+  const ordKey = r => isInv(r) ? '' : norm(r.orderNumber);
   const sigOf = r => {
     const o = {};
     Object.keys(r).sort().forEach(k => { if (k[0] !== '_') o[k] = r[k]; });
@@ -14170,12 +14177,11 @@ function mergeStIncremental(existingRows, batchFiles, asTransition) {
   });
 
   // 2) Build the supersede sets from the final incoming rows.
-  const incInv = new Set(), incOpenOrd = new Set(), incInvOrd = new Set(), incSigs = new Set();
-  let hasOpenRows = false;
+  const incInv = new Set(), incOpenOrd = new Set(), incSigs = new Set();
   incoming.forEach(r => {
     const i = invKey(r), o = ordKey(r);
-    if (i) { incInv.add(i); if (o) incInvOrd.add(o); }
-    else if (o) { incOpenOrd.add(o); hasOpenRows = true; }
+    if (i) incInv.add(i);
+    else if (o) incOpenOrd.add(o);
     else incSigs.add(sigOf(r));
   });
   // Unkeyed incoming rows that already exist verbatim are skipped (not re-added).
@@ -14188,7 +14194,7 @@ function mergeStIncremental(existingRows, batchFiles, asTransition) {
     const i = invKey(r), o = ordKey(r);
     let superseded = false;
     if (i) superseded = incInv.has(i);
-    else if (o) superseded = incOpenOrd.has(o) || (hasOpenRows && incInvOrd.has(o));
+    else if (o) superseded = incOpenOrd.has(o);
     else {
       const s = sigOf(r);
       if (incSigs.has(s)) existingSigs.add(s);
@@ -14217,6 +14223,61 @@ function mergeStIncremental(existingRows, batchFiles, asTransition) {
     replacedRows,
     newRows,
   };
+}
+
+// ─────────────────────────────────────────────
+// reconcileStInvoiceVsOrders — de-dupe the invoice and open-orders exports
+// ─────────────────────────────────────────────
+// The open-orders export repeats billing that the invoice export already
+// has: an order line's "Net Sell - CI" is what's been invoiced on it, and
+// those dollars are also invoice rows. Summing both double-counts billed
+// revenue/GP. Rule, per (order, rep, transition scope):
+//   • If invoice rows exist for it, the invoice export is the billing truth:
+//     order rows keep only their open leg (stSales / stMargin → 0).
+//   • If the invoices already cover the order's whole value (billed + open,
+//     within 1%), its open sell is stale (order closed since that export):
+//     openSell / openProfit → 0.
+//   • Orders with no invoice rows keep their order-file billing — it's the
+//     only record of it.
+// Per-rep keys matter: the order export includes other reps' split lines
+// on the same order, which must not be cancelled by this rep's invoices.
+// Idempotent and reversible: originals live in _raw* and are restored
+// before every pass, so incremental uploads can change the outcome.
+function reconcileStInvoiceVsOrders(rows) {
+  if (!Array.isArray(rows) || !rows.length) return { billedDropped: 0, openDropped: 0 };
+  const norm = v => (v === undefined || v === null) ? '' : String(v).trim().toUpperCase();
+  const isInv = r => r._stKind ? r._stKind === 'inv' : !!norm(r.invoiceNo);
+  const keyOf = r => `${r._isTransition ? 'T' : 'S'}|${norm(r.orderNumber)}|${norm(r.salesRepTeam)}`;
+  const FIELDS = ['stSales', 'stMargin', 'openSell', 'openProfit'];
+  const invTotal = new Map(), ordTotal = new Map();
+  for (const r of rows) {
+    if (!r) continue;
+    if (r._stReconciled) { // restore originals from the previous pass
+      FIELDS.forEach(f => { const k = '_raw_' + f; if (k in r) { if (r[k] === null) delete r[f]; else r[f] = r[k]; } });
+      delete r._stReconciled;
+    }
+    if (!norm(r.orderNumber)) continue;
+    const k = keyOf(r);
+    if (isInv(r)) invTotal.set(k, (invTotal.get(k) || 0) + (Number(r.stSales) || 0));
+    else ordTotal.set(k, (ordTotal.get(k) || 0) + (Number(r.stSales) || 0) + (Number(r.openSell) || 0));
+  }
+  let billedDropped = 0, openDropped = 0;
+  for (const r of rows) {
+    if (!r || isInv(r) || !norm(r.orderNumber)) continue;
+    const k = keyOf(r);
+    if (!invTotal.has(k)) continue;
+    const billed = Number(r.stSales) || 0;
+    const open   = Number(r.openSell) || 0;
+    const ordVal = ordTotal.get(k) || 0;
+    const closed = open && ordVal > 0 && invTotal.get(k) >= ordVal * 0.99;
+    if (!billed && !Number(r.stMargin) && !closed) continue;
+    FIELDS.forEach(f => { r['_raw_' + f] = r[f] === undefined ? null : r[f]; }); // null survives JSON
+    r._stReconciled = true;
+    if (billed || Number(r.stMargin)) { billedDropped += billed; r.stSales = 0; r.stMargin = 0; }
+    if (closed) { openDropped += open; r.openSell = 0; r.openProfit = 0; }
+  }
+  STATE.stReconcile = { billedDropped, openDropped, at: new Date().toISOString() };
+  return STATE.stReconcile;
 }
 
 // ─────────────────────────────────────────────
