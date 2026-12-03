@@ -6980,12 +6980,12 @@ async function readQuotesCache() {
   return r.json();
 }
 
-async function postProxyIngest(endpoint, rows, { headers = [], replace = true, fiscalYear = '' } = {}) {
+async function postProxyIngest(endpoint, rows, { headers = [], replace = true, fiscalYear = '', ...extra } = {}) {
   const base = proxyBase();
   const r = await fetch(base + endpoint, {
     method:  'POST',
     headers: { 'Content-Type': 'application/json' },
-    body:    JSON.stringify({ rows, headers, replace, fiscalYear }),
+    body:    JSON.stringify({ rows, headers, replace, fiscalYear, ...extra }),
     signal:  AbortSignal.timeout(30000),
   });
   if (!r.ok) throw new Error(`${endpoint} ${r.status}`);
@@ -7465,7 +7465,18 @@ async function hydrateNiceFromProxyV2({ silent = false } = {}) {
 // in IDB. Mirrors hydrateNiceFromProxyV2 with one critical difference:
 // enrichStWithRenewals() MUST run after STATE.stRaw is assigned, otherwise
 // renewal columns render blank in Renewals + Order Search.
-async function hydrateStFromProxy({ silent = false } = {}) {
+// Uploads await this so an incremental merge never runs against a
+// half-loaded STATE.stRaw (which would make the upload look like the
+// whole dataset).
+let _stHydratePromise = null;
+function hydrateStFromProxy(opts) {
+  const p = _hydrateStFromProxyImpl(opts);
+  const tracked = p.catch(() => null);
+  _stHydratePromise = tracked;
+  tracked.then(() => { if (_stHydratePromise === tracked) _stHydratePromise = null; });
+  return p;
+}
+async function _hydrateStFromProxyImpl({ silent = false } = {}) {
   const base = proxyBase();
   let status;
   try {
@@ -14000,7 +14011,8 @@ function handleParsedSt(parsed, errors) {
   STATE.stColMap = perFile[0].mapping;
   lsSave(LS_KEYS.stColMap, perFile[0].mapping);
 
-  applyStBatchPerFile(perFile);
+  const run = () => applyStBatchPerFile(perFile);
+  if (_stHydratePromise) _stHydratePromise.then(run); else run();
 
   if (realMissing.size) {
     toast('warn','Unmapped ST fields', `Missing: ${[...realMissing].join(', ')} — check the header row for typos / renames.`);
@@ -14016,13 +14028,14 @@ function applyStBatchPerFile(perFile) {
   const asTransition = !!STATE._importAsTransition;
   STATE._importAsTransition = false; // consume — next import is normal ST again
   let dropped = 0;
+  const uploadId = 'U' + Date.now();
   const batch = perFile.map(p => {
     const _stLabel = p.name || '';
     const projected = p.rows
       .map((r, i) => projectStRow(r, p.mapping, i))
       .filter(r => !isBlankProjected(r) ? true : (dropped++, false));
     if (asTransition) projected.forEach(r => { r._isTransition = true; });
-    projected.forEach(r => Object.assign(r, { _ingestSource: 'manual', _fileLabel: _stLabel }));
+    projected.forEach(r => Object.assign(r, { _ingestSource: 'manual', _fileLabel: _stLabel, _uploadId: uploadId }));
     return projected;
   });
   // Incremental merge: an upload only supersedes the invoices / orders it
@@ -14065,17 +14078,28 @@ function applyStBatchPerFile(perFile) {
   // column or a prior import already synthesized one).
   const fuzzyStamped = synthesizeCustParents(STATE.stRaw);
   // 02-03: IDB persist removed — POST to proxy is the only persistence.
-  // STATE.stRaw at this point is the union of any pre-existing data + this
-  // batch — use replace:true so the proxy mirrors the dashboard's view.
+  // Incremental: send ONLY this upload's rows with mode:'upsert'; the proxy
+  // applies the same supersede rules to its stored copy, so history on the
+  // proxy is never replaced by a partial upload. An older proxy without
+  // upsert support answers with mode 'merge'/'replace' — then fall back to
+  // posting the full merged set with replace:true (which also repairs the
+  // concat the old proxy just did).
   if (added) {
-    postProxyIngest('/st/ingest', STATE.stRaw, { replace: true, fiscalYear: STATE.fy?.fy || '' })
-      .then(() => { try { window.populateDataSourceCards?.(); } catch (_) {} })
-      .catch(e => toast('warn', 'Proxy ST ingest failed', `${e.message} — data is in memory only, retry from data-source card to persist.`));
+    const freshRows = STATE.stRaw.filter(r => r._uploadId === uploadId);
+    const fy = STATE.fy?.fy || '';
+    (async () => {
+      let res = await postProxyIngest('/st/ingest', freshRows, { replace: false, fiscalYear: fy, mode: 'upsert', asTransition });
+      if (!res || res.mode !== 'upsert') {
+        res = await postProxyIngest('/st/ingest', STATE.stRaw, { replace: true, fiscalYear: fy });
+      }
+      // Rows are on the proxy now — mark them so a later "Reload from proxy"
+      // doesn't keep them as unsynced manual rows AND re-add the proxy copy.
+      STATE.stRaw.forEach(r => { if (r._uploadId === uploadId) r._ingestSource = 'proxy'; });
+      STATE.stProxyMeta = Object.assign({}, STATE.stProxyMeta || {}, { syncedAt: res?.savedAt || new Date().toISOString() });
+      try { window.populateDataSourceCards?.(); } catch (_) {}
+    })().catch(e => toast('warn', 'Proxy ST ingest failed', `${e.message} — data is in memory only, retry from data-source card to persist.`));
   }
-  // Manual upload sets stSource — clear any 'proxy' provenance so subsequent
-  // boots don't silently re-hydrate over the user's local file.
   STATE.stSource = 'manual';
-  STATE.stProxyMeta = null;
   rebuild();
   const dropMsg = dropped ? ` · skipped ${dropped} blank` : '';
   const fuzzyMsg = fuzzyStamped ? ` · merged ${fuzzyStamped} name variants under synthesized parents` : '';
@@ -14188,6 +14212,7 @@ function mergeStIncremental(existingRows, batchFiles, asTransition) {
   }).length;
   return {
     rows: [...kept, ...fresh],
+    freshRows: fresh,
     incomingCount: fresh.length,
     replacedRows,
     newRows,
