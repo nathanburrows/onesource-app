@@ -79,7 +79,7 @@ REBILLS — yearly re-invoicings of the same customer + product against a master
 <!-- REVIEW: comp plan below assumed standard ePlus AE structure — confirm tiers/accelerator/timing match the active rep's plan before distributing to other sellers. -->
 COMMISSION
 - Paid on NICE-source margin only. ST is validation, never paid.
-- Five volume tiers (9–13%) on QTD margin; quarterly accelerator (0–3%) on blended margin %; tier-crossing true-ups re-pay prior-month margin at the higher rate.
+- Volume tiers on QTD margin; quarterly accelerator on blended margin %; tier-crossing true-ups re-pay prior-month margin at the higher rate.
 - `splitPercent` — the rep's share of the deal (co-sells weighted by this).
 - Recon tags: Match (gap <3%), Mismatch (gap ≥3%), Missing (NICE row no order link), Ghost (NICE-only).
 - Pay timing: each MONTH's commission lands on the LAST FRIDAY of the FOLLOWING MONTH (monthly cadence, not quarterly). When asked "how does my comp work," explain this — but do NOT invent specific tier $ thresholds or accelerator % triggers; if asked for brackets, say "exact tier thresholds aren't in my context — Open: commission-pay."

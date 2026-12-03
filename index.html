@@ -6261,6 +6261,7 @@ const STATE = {
   // ePlus default = 4 (April). Each client can have their own FY start month so
   // FY/quarter calculations align with what the customer recognizes.
   _clientFyByParent: {},
+  commTiersConfig: null,  // loaded at boot from proxy /commission/config
 };
 
 // ─────────────────────────────────────────────
@@ -17184,6 +17185,24 @@ async function bootLoadRenewalCoverage() {
 }
 window.bootLoadRenewalCoverage = bootLoadRenewalCoverage;
 
+// Load commission tier config from proxy at boot. Populates STATE.commTiersConfig
+// so commVolumeTier() and commAccelAdder() can read rates without hardcoding them
+// in the public source. Non-fatal — calculates with zero rates if proxy is down.
+async function loadCommissionConfig({ silent = false } = {}) {
+  try {
+    const base = (typeof proxyBase === 'function') ? proxyBase() : 'https://127.0.0.1:8787';
+    const res  = await fetch(base + '/commission/config', { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (data && Array.isArray(data.tiers) && data.tiers.length) {
+      STATE.commTiersConfig = data;
+      if (!silent) console.info('[comm] tier config loaded from proxy:', data.tiers.length, 'tiers');
+    }
+  } catch (e) {
+    console.warn('[comm] tier config load failed (non-fatal):', e && e.message || e);
+  }
+}
+
 // Re-render the renewals (rn) table whenever the crosslink engine refreshes —
 // stale-detection in rnCoverageStateFor depends on the live STATE.quotesRows
 // snapshot, so an ST/NICE/quote refresh that retires a quote should immediately
@@ -20305,30 +20324,20 @@ function flashElement(el) {
 // ─────────────────────────────────────────────
 // Source of truth: NICE rows (niceMargin + niceSales). ST is used only for the
 // rep picker (distinct salesRepTeam values) and for sales cross-check.
-// Tier table = standard ePlus AE comp plan (REVIEW: confirm tiers match active
-// rep's plan before distributing). Volume rate is "rate on
-// dollar one" — applied to the entire QTD volume at that tier; tier crossings
-// trigger a true-up on prior-month margin in the same quarter.
-const COMM_TIERS = [
-  { upTo: 125000,  rate: 0.09, label: 'T1', range: '$0–$125K' },
-  { upTo: 250000,  rate: 0.10, label: 'T2', range: '$125K–$250K' },
-  { upTo: 500000,  rate: 0.11, label: 'T3', range: '$250K–$500K' },
-  { upTo: 1000000, rate: 0.12, label: 'T4', range: '$500K–$1M' },
-  { upTo: Infinity,rate: 0.13, label: 'T5', range: '$1M+' },
-];
+// Tier table and accelerator bands are loaded from the local proxy at boot
+// (GET /commission/config). No rates or thresholds are stored here.
 function commVolumeTier(qtdMargin) {
-  for (const t of COMM_TIERS) {
-    if (qtdMargin <= t.upTo) return t;
-  }
-  return COMM_TIERS[COMM_TIERS.length - 1];
+  const tiers = STATE.commTiersConfig && STATE.commTiersConfig.tiers;
+  if (!tiers || !tiers.length) return { rate: 0, label: '—', range: '—', upTo: Infinity };
+  for (const t of tiers) { if (qtdMargin <= t.upTo) return t; }
+  return tiers[tiers.length - 1];
 }
-// Accelerator adder layered on top of the volume tier rate based on the
-// quarter's blended margin %. Paid as a quarterly lump on qTotalMargin.
+// Accelerator adder: reads bands from proxy config, falls back to zero.
 function commAccelAdder(blendedPct) {
-  if (blendedPct >= 20) return { rate: 0.03, band: '>20%' };
-  if (blendedPct >= 15) return { rate: 0.02, band: '15–19.99%' };
-  if (blendedPct >= 10) return { rate: 0.01, band: '10–14.99%' };
-  return                       { rate: 0,    band: '<10%' };
+  const bands = STATE.commTiersConfig && STATE.commTiersConfig.accelBands;
+  if (!bands || !bands.length) return { rate: 0, band: '—' };
+  for (const b of bands) { if (blendedPct >= b.minPct) return { rate: b.rate, band: b.band }; }
+  return { rate: 0, band: '—' };
 }
 // ePlus FY: Q1 Apr–Jun, Q2 Jul–Sep, Q3 Oct–Dec, Q4 Jan–Mar.
 function commFYQuarter(ym) {
@@ -23947,7 +23956,7 @@ function buildCommissionSchedule(source, overlayMonths, opts) {
       qTotalMargin: qtdMargin,
       qTotalSales:  qtdSales,
       qBlendedPct,
-      finalTier:    lastMonth ? lastMonth.tier : COMM_TIERS[0],
+      finalTier:    lastMonth ? lastMonth.tier : commVolumeTier(0),
       finalTierRate:lastMonth ? lastMonth.tier.rate : 0,
       accelBand:    accel.band,
       accelRate:    accel.rate,
@@ -37409,6 +37418,7 @@ try { _ensureBootOverlay(); } catch (_) {}
   // call so the user's multi-year masters / rebill links are applied on
   // the first render. Safe in non-Electron contexts (returns silently).
   try { await loadOrderOverrides(); } catch (_) {}
+  try { await loadCommissionConfig({ silent: true }); } catch (_) {}
 
   // 02-03: IDB removal sweep. No more probe; no more boot-time IDB restore.
   // Proxy is the only source of truth. Restore __activeRep from localStorage
