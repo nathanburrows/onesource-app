@@ -42239,10 +42239,12 @@ Use the response format from SYSTEM_PROMPT.`;
       try { pickFiles('.xls,.xlsx,.csv', routeFiles); } catch (_) {}
       return;
     }
-    // CRM — no manual-import path exists. Open Dynamics + show the bookmarklet
-    // page so the user can re-run the bulk sync.
+    // CRM — no manual-import path exists. Open the data source modal (which shows
+    // the drag-to-install bookmarklet block) + open Dynamics in a new tab.
     if (source === 'crm') {
-      try { toast('info', 'CRM is bookmarklet-only', 'No file path exists for CRM. Drag the CRM-Import bookmarklet to your bookmarks bar, then click it from any Dynamics page to refresh the proxy cache.'); } catch (_) {}
+      if (!document.getElementById('ds-table-modal')) {
+        window.openDataSourceTable?.('crm');
+      }
       window.open('https://eplus.crm.dynamics.com/main.aspx', '_blank', 'noopener');
       dsShowResyncToast('Dynamics 365', '📥 CRM-Import');
       return;
@@ -42496,6 +42498,20 @@ Use the response format from SYSTEM_PROMPT.`;
 
   // ── CRM ─────────────────────────────────────────────────────────────────
   async function dsOpenCrm(modal, accent) {
+    // Pre-load bookmarklet.html so the drag-to-install block is ready immediately.
+    await dsLoadBookmarklets();
+    // Inject persistent bookmarklet install block into the modal card, above controls.
+    // Lives outside #ds-modal-body so it survives tab switches and data reloads.
+    if (!modal.querySelector('#ds-modal-bm-block')) {
+      const bmHtml = dsBookmarkletDragHtml('crm');
+      if (bmHtml) {
+        const bmDiv = document.createElement('div');
+        bmDiv.id = 'ds-modal-bm-block';
+        bmDiv.innerHTML = bmHtml;
+        const controls = modal.querySelector('#ds-modal-controls');
+        controls?.parentNode?.insertBefore(bmDiv, controls);
+      }
+    }
     let payload = null;
     try {
       const res = await fetch(dsProxyUrl() + '/crm/dump', { signal: AbortSignal.timeout(15000) });
@@ -42505,10 +42521,12 @@ Use the response format from SYSTEM_PROMPT.`;
       return;
     }
     if (!payload?.count) {
-      dsRenderEmpty(modal, accent, 'No CRM data cached', 'Run the bulk-sync bookmarklet from a Dynamics 365 page to populate accounts, opportunities, ERRs, and activities.',
-        `<button type="button" id="ds-empty-cta" style="background:linear-gradient(135deg,#6366f1,#a855f7);color:#fff;border:none;border-radius:8px;padding:10px 22px;font-size:13px;font-weight:600;cursor:pointer;">Set up CRM bookmarklet →</button>`);
+      dsRenderEmpty(modal, accent, 'No CRM data cached',
+        'Drag the bookmarklet above to your bookmarks bar, then open Dynamics and click it to bulk-sync accounts, opportunities, ERRs, and activities.',
+        `<a href="https://eplus.crm.dynamics.com/main.aspx" target="_blank" rel="noopener" onclick="event.stopPropagation();" style="display:inline-flex;align-items:center;gap:6px;background:linear-gradient(135deg,#6366f1,#a855f7);color:#fff;text-decoration:none;border-radius:8px;padding:10px 22px;font-size:13px;font-weight:600;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          Open Dynamics 365 →</a>`);
       modal.querySelector('#ds-modal-meta').textContent = 'no data';
-      modal.querySelector('#ds-empty-cta')?.addEventListener('click', () => dsTriggerResync('crm'));
       dsEnableActionBtns(modal, { hasData: false, source: 'crm' });
       return;
     }
